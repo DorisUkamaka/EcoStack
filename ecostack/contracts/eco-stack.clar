@@ -11,13 +11,21 @@
 (define-constant ERR_INVALID_AMOUNT (err u102))
 (define-constant ERR_UNSTAKING_LOCKED (err u103))
 (define-constant ERR_NO_STAKE_FOUND (err u104))
+(define-constant ERR_INVALID_TREASURY_OPERATION (err u105))
+(define-constant ERR_INSUFFICIENT_TREASURY (err u106))
 
 (define-constant UNBONDING_PERIOD u1008) ;; 7 days in blocks (assuming ~10min blocks)
 (define-constant MIN_STAKE_AMOUNT u1000000) ;; 1 STX minimum
+(define-constant PROTOCOL_FEE_BPS u1000) ;; 10% fee (1000 basis points)
+(define-constant BASIS_POINTS u10000)
 
 ;; data vars
 (define-data-var total-staked uint u0)
 (define-data-var protocol-paused bool false)
+(define-data-var reward-pool uint u0)
+(define-data-var total-rewards-distributed uint u0)
+(define-data-var treasury-balance uint u0)
+(define-data-var last-reward-update uint u0)
 
 ;; data maps
 (define-map stakes 
@@ -30,6 +38,11 @@
 )
 
 (define-map rewards-claimed principal uint)
+
+(define-map reward-rates 
+  uint ;; block height
+  uint ;; reward rate per block per STX staked
+)
 
 ;; public functions
 
@@ -47,7 +60,7 @@
     
     (map-set stakes staker {
       amount: (+ (get amount current-stake) amount),
-      stake-height: (if (is-eq (get amount current-stake) u0) block-height (get stake-height current-stake)),
+      stake-height: (if (is-eq (get amount current-stake) u0) stacks-block-height (get stake-height current-stake)),
       unbonding-height: none
     })
     
@@ -70,11 +83,11 @@
     (map-set stakes staker {
       amount: (get amount current-stake),
       stake-height: (get stake-height current-stake),
-      unbonding-height: (some (+ block-height UNBONDING_PERIOD))
+      unbonding-height: (some (+ stacks-block-height UNBONDING_PERIOD))
     })
     
-    (print {event: "initiate-unstake", staker: staker, amount: amount, unbonding-height: (+ block-height UNBONDING_PERIOD)})
-    (ok (+ block-height UNBONDING_PERIOD))
+    (print {event: "initiate-unstake", staker: staker, amount: amount, unbonding-height: (+ stacks-block-height UNBONDING_PERIOD)})
+    (ok (+ stacks-block-height UNBONDING_PERIOD))
   )
 )
 
@@ -84,7 +97,7 @@
     (current-stake (unwrap! (map-get? stakes staker) ERR_NO_STAKE_FOUND))
     (unbonding-height (unwrap! (get unbonding-height current-stake) ERR_UNSTAKING_LOCKED))
   )
-    (asserts! (>= block-height unbonding-height) ERR_UNSTAKING_LOCKED)
+    (asserts! (>= stacks-block-height unbonding-height) ERR_UNSTAKING_LOCKED)
     
     (let ((stake-amount (get amount current-stake)))
       (try! (as-contract (stx-transfer? stake-amount tx-sender staker)))
@@ -112,7 +125,7 @@
   (match (map-get? stakes staker)
     current-stake 
       (match (get unbonding-height current-stake)
-        unbonding-height (>= block-height unbonding-height)
+        unbonding-height (>= stacks-block-height unbonding-height)
         false
       )
     false
@@ -124,4 +137,113 @@
     total-staked: (var-get total-staked),
     protocol-paused: (var-get protocol-paused)
   }
+)
+
+;; reward distribution functions
+
+(define-public (claim-rewards)
+  (let (
+    (staker tx-sender)
+    (current-stake (unwrap! (map-get? stakes staker) ERR_NO_STAKE_FOUND))
+    (pending-rewards (get-pending-rewards staker))
+  )
+    (asserts! (> pending-rewards u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= pending-rewards (var-get reward-pool)) ERR_INSUFFICIENT_TREASURY)
+    
+    (try! (as-contract (stx-transfer? pending-rewards tx-sender staker)))
+    
+    (map-set rewards-claimed staker (+ (default-to u0 (map-get? rewards-claimed staker)) pending-rewards))
+    (var-set reward-pool (- (var-get reward-pool) pending-rewards))
+    (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
+    
+    (print {event: "claim-rewards", staker: staker, amount: pending-rewards})
+    (ok pending-rewards)
+  )
+)
+
+(define-public (fund-reward-pool (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set reward-pool (+ (var-get reward-pool) amount))
+    
+    (print {event: "fund-reward-pool", amount: amount, new-pool-balance: (var-get reward-pool)})
+    (ok amount)
+  )
+)
+
+(define-public (transfer-to-treasury (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= amount (stx-get-balance (as-contract tx-sender))) ERR_INSUFFICIENT_TREASURY)
+    
+    (try! (as-contract (stx-transfer? amount tx-sender CONTRACT_OWNER)))
+    (var-set treasury-balance (+ (var-get treasury-balance) amount))
+    
+    (print {event: "treasury-transfer", amount: amount})
+    (ok amount)
+  )
+)
+
+(define-public (emergency-pause)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set protocol-paused true)
+    (print {event: "protocol-paused"})
+    (ok true)
+  )
+)
+
+(define-public (emergency-unpause)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (var-set protocol-paused false)
+    (print {event: "protocol-unpaused"})
+    (ok true)
+  )
+)
+
+;; reward calculation functions
+
+(define-read-only (get-pending-rewards (staker principal))
+  (match (map-get? stakes staker)
+    current-stake
+      (let (
+        (stake-amount (get amount current-stake))
+        (stake-start (get stake-height current-stake))
+        (blocks-staked (- stacks-block-height stake-start))
+        (claimed-rewards (default-to u0 (map-get? rewards-claimed staker)))
+        (base-reward (/ (* stake-amount blocks-staked) u100000)) ;; Simple linear calculation
+      )
+        (if (> base-reward claimed-rewards) (- base-reward claimed-rewards) u0)
+      )
+    u0
+  )
+)
+
+(define-read-only (get-reward-pool-status)
+  {
+    reward-pool: (var-get reward-pool),
+    total-rewards-distributed: (var-get total-rewards-distributed),
+    treasury-balance: (var-get treasury-balance)
+  }
+)
+
+(define-read-only (get-staker-info (staker principal))
+  (match (map-get? stakes staker)
+    current-stake
+      {
+        stake: current-stake,
+        pending-rewards: (get-pending-rewards staker),
+        total-claimed: (default-to u0 (map-get? rewards-claimed staker))
+      }
+    {
+      stake: none,
+      pending-rewards: u0,
+      total-claimed: u0
+    }
+  )
 )
